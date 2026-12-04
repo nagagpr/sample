@@ -1,1 +1,122 @@
-s
+#codebase
+
+## Context
+We have a FastAPI endpoint `GET /v1/statements/{statement_id}` that returns a presigned S3 URL for one statement file. The UI calls it, reads `url` from the response, and the browser downloads the file.
+
+Example today:
+GET {{baseUrl}}/v1/statements/DDM:B1SW_75c112118d4e_20250228_DDM_Monthly
+Accept: application/json
+→ 200
+```json
+{
+  "id": "DDM:B1SW_75c112118d4e_20250228_DDM_Monthly",
+  "file_type": "application/json",
+  "url": "https://use1-eas-dev-edge-client.s3.amazonaws.com/out/statements/DDM%3AB1SW/75c112118d4e/2025/02/28/DDM/Monthly/...",
+  "expires_at": "2026-12-04T16:24:50.028318Z"
+}
+```
+The downloaded file is saved as `DDM_B1SW_75c112118d4e_20250228_DDM_Monthly.json`.
+
+New requirement: the UI now shows a list of statements with checkboxes. The user ticks several and clicks one Download button. We need a new API that takes the selected statement IDs, gets every file from S3, puts them in one ZIP, and gives the UI a single download.
+
+## Step 1: Analyze the existing API first (no code changes yet)
+Find and read everything behind `GET /v1/statements/{statement_id}`:
+- the router function `get_statement` and its decorator
+- `StatementsService`: how a statement_id is validated, parsed and mapped to the S3 bucket and key, and how the presigned URL and `expires_at` are built
+- `AuthService` / `get_auth_service`: how the Bearer token is checked
+- `StatementEntitlementService` / `get_statement_entitlement_service`: how we check that the user may see a statement
+- the `MediaType` enum and how the Accept value maps to the file extension and S3 key
+- `StatementResponse`, `ErrorResponse`, custom exceptions and exception handlers
+- config and settings (bucket, prefixes, URL expiry), the S3 client (boto3 or aioboto3, sync or async), and the logging style
+- the existing tests for this endpoint and their fixtures and mocks (for example moto)
+- how the app is deployed (Lambda + API Gateway, ECS, etc.), because that limits response size and request time
+
+Then reply with:
+- a short summary of how the existing flow works
+- the files you will add or change
+- anything in the design below that conflicts with what you found
+
+Wait for my go-ahead before writing code.
+
+## Step 2: Build the new endpoint
+Add `POST /v1/statements/bulk-download` to the same router.
+
+### Request
+- Headers: `Authorization: Bearer <token>`, `Content-Type: application/json`, `Accept: application/json`
+- Body (new Pydantic model, e.g. `BulkStatementDownloadRequest`):
+  - `statement_ids`: list[str], required, at least 1 and at most `MAX_BULK_STATEMENTS` (config, default 50). Remove duplicates and keep the order.
+  - `file_type`: `MediaType`, optional, with the same default as the GET endpoint. This is the format of every file in the ZIP.
+
+### Behavior
+1. Authenticate exactly like the GET endpoint (same dependencies, same 401 behavior).
+2. Check every ID with the same validation the GET endpoint uses. If any ID is invalid, return 400 and list the bad IDs.
+3. Check entitlement for every ID. If the user is not entitled to even one of them, return 403 for the whole request and list those IDs. Never put a file the user is not entitled to in the ZIP.
+4. Map each ID to its S3 key by reusing the existing logic. If that logic is inside the GET handler or a private method, move it into a shared helper. The GET endpoint must behave exactly as before.
+5. Download the files from S3 in parallel with a limit on concurrency (for example a semaphore of 10). If the S3 client is synchronous, run the calls in a threadpool so they don't block the event loop.
+6. Write the ZIP to a temp file, not fully in memory, using ZIP_DEFLATED. Name each entry the way the single download does: the statement ID with `:` replaced by `_`, plus the extension for `file_type` (e.g. `DDM_B1SW_75c112118d4e_20250228_DDM_Monthly.pdf`).
+7. If a file does not exist in S3, skip it and report it in `failed`. The other files still go into the ZIP. If none of the files exist, return 404.
+8. If the total size of the files is over `MAX_BULK_ZIP_BYTES` (config, default 200 MB), return 413.
+9. Upload the ZIP to the same bucket under a temporary prefix (configurable, e.g. `out/statements/bulk/{yyyy}/{mm}/{dd}/{uuid}.zip`).
+   - Return a presigned GET URL with the same expiry as the single endpoint.
+   - Set `ResponseContentDisposition=attachment; filename="statements_<UTC timestamp>.zip"` so the browser saves it with a readable name.
+   - Delete the local temp file afterwards.
+10. Log the user, the number of IDs requested, included and failed, and how long it took. Never log the token or the presigned URL.
+
+### Response 200
+Keep the first four fields the same as `StatementResponse` so the UI can handle both responses the same way:
+```json
+{
+  "id": "bulk_<uuid>",
+  "file_type": "application/zip",
+  "url": "<presigned url>",
+  "expires_at": "<ISO-8601 UTC>",
+  "file_name": "statements_20261204T161450Z.zip",
+  "requested_count": 3,
+  "included_count": 2,
+  "failed": [
+    { "statement_id": "DDM:B1SW_75c112118d4e_20250131_DDM_Monthly", "reason": "NOT_FOUND" }
+  ]
+}
+```
+
+### Errors
+Use the existing `ErrorResponse` and exception handlers:
+- 400: invalid body, invalid IDs, or too many IDs
+- 401: missing or bad token
+- 403: not entitled to one or more IDs
+- 404: none of the files were found
+- 413: files too large
+- 500: anything else
+
+If the project converts FastAPI's 422 into 400, do the same here.
+
+### Docs
+Give the decorator `summary`, `description` and `responses` in the same style as the GET endpoint so Swagger shows it properly.
+
+## Step 3: Tests
+Add tests next to the existing statement tests, using the same fixtures and mocks:
+- happy path: 3 IDs → 200, and the ZIP has 3 entries with the right names and contents
+- duplicate IDs are zipped only once
+- empty list, and more than the max number of IDs → 400
+- invalid ID format → 400
+- missing or bad token → 401
+- one ID not entitled → 403, and nothing is uploaded
+- one file missing in S3 → 200 with that ID in `failed`
+- all files missing → 404
+- size limit exceeded → 413
+- the existing GET tests still pass unchanged
+
+Run the full test suite, lint and type-check, and fix anything that broke.
+
+## Step 4: Hand-over (once everything passes)
+Give me:
+1. The files added or changed, one line each.
+2. A sample request as cURL and as a Postman setup (method, `{{baseUrl}}/v1/statements/bulk-download`, headers, raw JSON body). Use realistic IDs in our format, e.g. `DDM:B1SW_75c112118d4e_20250228_DDM_Monthly`.
+3. A sample 200 response, a sample partial response (with `failed`), and a sample body for each error code (400, 401, 403, 404, 413, 500), using the real field names from `ErrorResponse`.
+4. A short note for the UI team: send this POST with the checked IDs, then start the download from `url`, the same way as today's single download.
+5. Any config or infrastructure changes needed:
+   - new environment variables
+   - an S3 lifecycle rule that deletes the bulk prefix after, for example, 1 day
+   - IAM permission for `s3:PutObject` on the bulk prefix
+
+Don't change how the existing GET endpoint behaves. Don't add new libraries unless they're needed, and tell me if you add any.
