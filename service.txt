@@ -1,1 +1,17 @@
-as
+Read `docs/spa-docs/portal-gap-summary.html` (and any referenced full report in `docs/spa-docs/`) to extract all "Best-Suited Option" technology recommendations for both Page 1 (Frontend) and Page 2 (Backend), as well as any open decisions.
+
+Then, inspect the existing codebase in this workspace and follow a strict PLAN-FIRST workflow—DO NOT edit, create, or delete any files yet, and DO NOT run commands yet:
+
+1. **Current State vs. Target Architecture Assessment:**
+   - Summarize the current frontend stack and whether an existing backend service/API already exists in this repository or via external endpoints.
+   - Explicitly determine whether a new **Python + FastAPI** backend service is required (e.g., if auth, token validation, integrations, or data store logic are currently missing or exposed on the client) or if an existing backend should be retained/containerized.
+
+2. **Step-by-Step Migration & Build Plan:**
+   - **Frontend Migration:** Detail exact package upgrades/replacements, TypeScript, routing, UI components, charts, state management, API client, auth, and error-handling changes needed to match Page 1's best-suited options.
+   - **Backend Implementation (if required):** Outline a clean `backend/` directory structure using Python + FastAPI (including Pydantic models, auth/token validation middleware, API routes, integrations, and environment configuration).
+   - **Local Docker Setup:** Detail the `Dockerfile`(s) (multi-stage build for the React SPA served via Nginx, plus FastAPI Uvicorn container if applicable) and a root `docker-compose.yml` to build and run the full stack locally with health checks and `.env` wiring.
+
+3. **Open Decisions & Risks:**
+   - List any open decisions from `portal-gap-summary.html` or ambiguities in the codebase that need my confirmation before implementation.
+
+Present the complete plan clearly so I can review and approve it before you generate code or run `docker compose up --build`.
