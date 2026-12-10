@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AWS Cognito Identity Pool + S3 setup (Okta OIDC) - Wire Recon</title>
+<style>
+  :root { --fg:#1f2933; --muted:#616e7c; --bg:#f7f9fb; --card:#fff; --line:#d9e2ec; --accent:#0b5fff; --warn:#fff6e0; --warnline:#f0b429; --code:#0f172a; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.6 system-ui,Segoe UI,Roboto,sans-serif; color:var(--fg); background:var(--bg); }
+  main { max-width:900px; margin:0 auto; padding:32px 20px 80px; }
+  h1 { font-size:1.8rem; margin:0 0 4px; }
+  h2 { margin-top:44px; padding-top:12px; border-top:2px solid var(--line); font-size:1.35rem; }
+  h3 { margin-top:24px; font-size:1.05rem; }
+  .sub { color:var(--muted); margin-bottom:24px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:16px 20px; margin:16px 0; }
+  .note { background:var(--warn); border-left:4px solid var(--warnline); padding:10px 14px; border-radius:4px; margin:16px 0; }
+  table { border-collapse:collapse; width:100%; margin:12px 0; }
+  th,td { border:1px solid var(--line); padding:8px 10px; text-align:left; vertical-align:top; font-size:.93rem; }
+  th { background:#eef2f7; }
+  pre { background:var(--code); color:#e6edf3; padding:14px; border-radius:6px; overflow-x:auto; font-size:.85rem; line-height:1.45; }
+  code { font-family:Consolas,Menlo,monospace; background:#eef2f7; padding:1px 5px; border-radius:4px; font-size:.88em; }
+  pre code { background:none; padding:0; }
+  ol li, ul li { margin:6px 0; }
+  .toc a { color:var(--accent); text-decoration:none; }
+  .ph { color:#b42318; font-weight:600; }
+</style>
+</head>
+<body>
+<main>
+
+<h1>AWS Cognito Identity Pool + S3 Setup</h1>
+<div class="sub">Lets the browser app read wire reports from S3 using the user's Okta login. No AWS keys are stored in the app.</div>
+
+<div class="card toc">
+  <strong>Contents</strong>
+  <ol>
+    <li><a href="#how">How it works</a></li>
+    <li><a href="#values">Values to collect first</a></li>
+    <li><a href="#step1">Step 1 - Add Okta as an IAM OIDC provider</a></li>
+    <li><a href="#step2">Step 2 - Create the S3 access policy</a></li>
+    <li><a href="#step3">Step 3 - Create the IAM role for authenticated users</a></li>
+    <li><a href="#step4">Step 4 - Create the Cognito identity pool</a></li>
+    <li><a href="#step5">Step 5 - Add the S3 bucket CORS rule</a></li>
+    <li><a href="#step6">Step 6 - Put the pool ID into the app</a></li>
+    <li><a href="#step7">Step 7 - Test</a></li>
+    <li><a href="#groups">Optional - per-group access (Okta groups)</a></li>
+    <li><a href="#trouble">Troubleshooting</a></li>
+  </ol>
+</div>
+
+<h2 id="how">1. How it works</h2>
+<ol>
+  <li>User signs in with Okta in the app and the app gets an Okta <strong>ID token</strong>.</li>
+  <li>The app sends that ID token to a <strong>Cognito identity pool</strong>.</li>
+  <li>Cognito checks the token against the Okta OIDC provider registered in IAM, then hands back <strong>temporary AWS credentials</strong> for an IAM role.</li>
+  <li>The app uses those credentials to <code>ListBucket</code> / <code>GetObject</code> on the S3 bucket directly from the browser.</li>
+</ol>
+<p>Use a <strong>Cognito identity pool</strong> (Federated identities), <em>not</em> a user pool. You do not need a user pool because Okta is the login system.</p>
+
+<h2 id="values">2. Values to collect first</h2>
+<table>
+  <tr><th>Item</th><th>Value (from the screenshot)</th></tr>
+  <tr><td>Okta issuer URL</td><td><code>https://loginprev.rnt.com/oauth2/aus16paiiwoJxU6FC1d8</code></td></tr>
+  <tr><td>Okta audience (client ID of the app)</td><td><code>0oa1711vvwv6z7f2a1d8</code></td></tr>
+  <tr><td>S3 bucket</td><td><code>wire-recon-dev-env</code></td></tr>
+  <tr><td>S3 prefix</td><td><code>wire-recon/wire-reports/</code></td></tr>
+  <tr><td>AWS region</td><td class="ph">same as in your .env (VITE_AWS_REGION), e.g. us-east-1</td></tr>
+  <tr><td>Local app origin</td><td><code>http://localhost:3000</code></td></tr>
+  <tr><td>Production site origin</td><td class="ph">your production URL, e.g. https://wire-recon.yourcompany.com</td></tr>
+</table>
+<div class="note">Zoom into the screenshot values and copy them exactly. Letters such as <code>l</code>, <code>1</code>, <code>I</code>, <code>O</code> and <code>0</code> are easy to misread. Better still, copy the issuer and client ID from the Okta admin console.</div>
+<p>You need AWS permissions to create IAM providers, IAM roles/policies, Cognito identity pools, and to edit the bucket's CORS. If you lack them, give this document to your AWS admin.</p>
+
+<h2 id="step1">3. Step 1 - Add Okta as an IAM OIDC provider</h2>
+<ol>
+  <li>Sign in to the AWS Console and open <strong>IAM</strong>.</li>
+  <li>Left menu: <strong>Identity providers</strong> &rarr; <strong>Add provider</strong>.</li>
+  <li>Provider type: <strong>OpenID Connect</strong>.</li>
+  <li>Provider URL: <code>https://loginprev.rnt.com/oauth2/aus16paiiwoJxU6FC1d8</code></li>
+  <li>Audience: <code>0oa1711vvwv6z7f2a1d8</code></li>
+  <li>Click <strong>Add provider</strong>. (AWS fetches the certificate thumbprint automatically for public HTTPS endpoints.)</li>
+</ol>
+<div class="note">The issuer URL must be reachable from the internet, because AWS reads <code>/.well-known/openid-configuration</code> from it. If Okta is internal-only, the provider will fail to add.</div>
+
+<h2 id="step2">4. Step 2 - Create the S3 access policy</h2>
+<ol>
+  <li>IAM &rarr; <strong>Policies</strong> &rarr; <strong>Create policy</strong> &rarr; <strong>JSON</strong> tab.</li>
+  <li>Paste the policy below.</li>
+  <li>Name it <code>WireReconS3ReadOnly</code> and create it.</li>
+</ol>
+<pre><code>{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ListWireReports",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::wire-recon-dev-env",
+      "Condition": {
+        "StringLike": { "s3:prefix": ["wire-recon/wire-reports/*", "wire-recon/wire-reports/"] }
+      }
+    },
+    {
+      "Sid": "ReadWireReports",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::wire-recon-dev-env/wire-recon/wire-reports/*"
+    }
+  ]
+}</code></pre>
+<p>This is read-only and limited to the one prefix: nothing else in the bucket is visible.</p>
+
+<h2 id="step3">5. Step 3 - Create the IAM role for authenticated users</h2>
+<p>The trust policy needs the identity pool ID, which does not exist yet. Two ways:</p>
+<ul>
+  <li><strong>Easiest:</strong> let the Cognito wizard create the role in Step 4 (it writes the trust policy for you), then attach <code>WireReconS3ReadOnly</code> to it afterwards.</li>
+  <li><strong>Manual:</strong> create the role now with the trust policy below, using a placeholder pool ID, and fix it after Step 4.</li>
+</ul>
+
+<h3>Manual creation</h3>
+<ol>
+  <li>IAM &rarr; <strong>Roles</strong> &rarr; <strong>Create role</strong>.</li>
+  <li>Trusted entity type: <strong>Custom trust policy</strong>. Paste:</li>
+</ol>
+<pre><code>{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": { "Federated": "cognito-identity.amazonaws.com" },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": { "cognito-identity.amazonaws.com:aud": "&lt;REGION&gt;:&lt;IDENTITY-POOL-GUID&gt;" },
+        "ForAnyValue:StringLike": { "cognito-identity.amazonaws.com:amr": "authenticated" }
+      }
+    }
+  ]
+}</code></pre>
+<ol start="3">
+  <li>Next &rarr; attach <code>WireReconS3ReadOnly</code>.</li>
+  <li>Name it <code>WireReconCognitoAuthRole</code> and create it.</li>
+  <li>After Step 4, edit the trust policy and replace the <code>aud</code> value with the real pool ID (format <code>us-east-1:xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx</code>).</li>
+</ol>
+
+<h2 id="step4">6. Step 4 - Create the Cognito identity pool</h2>
+<ol>
+  <li>AWS Console &rarr; <strong>Amazon Cognito</strong> &rarr; <strong>Identity pools</strong> &rarr; <strong>Create identity pool</strong>. Check the region (top right) is the one your app uses.</li>
+  <li><strong>Configure identity pool trust:</strong> User access = <strong>Authenticated access</strong> only (do <em>not</em> enable guest access). Authenticated identity sources = <strong>OpenID Connect (OIDC)</strong>. Next.</li>
+  <li><strong>Configure permissions:</strong> choose <strong>Use an existing role</strong> and select <code>WireReconCognitoAuthRole</code>. (Or "Create a new role" and attach the policy afterwards.) Next.</li>
+  <li><strong>Connect identity providers:</strong> select the OIDC provider you added in Step 1 (the Okta URL). Role selection: <strong>Use default authenticated role</strong> for now. Next.</li>
+  <li><strong>Configure properties:</strong> name it <code>wire-recon-identity-pool</code>. Next.</li>
+  <li>Review &rarr; <strong>Create identity pool</strong>.</li>
+  <li>Open the new pool and copy the <strong>Identity pool ID</strong> (looks like <code>us-east-1:xxxxxxxx-xxxx-...</code>).</li>
+  <li>If you made the role manually, go back and fix its trust policy with this ID (Step 3, item 5).</li>
+</ol>
+<p>Leave the basic (classic) authflow off unless you need it; the app uses the enhanced flow (<code>GetId</code> + <code>GetCredentialsForIdentity</code>).</p>
+
+<h2 id="step5">7. Step 5 - Add the S3 bucket CORS rule</h2>
+<p>Needed because the browser calls S3 directly.</p>
+<ol>
+  <li>S3 &rarr; bucket <code>wire-recon-dev-env</code> &rarr; <strong>Permissions</strong> tab.</li>
+  <li>Scroll to <strong>Cross-origin resource sharing (CORS)</strong> &rarr; <strong>Edit</strong>.</li>
+  <li>Paste (replace the production URL):</li>
+</ol>
+<pre><code>[
+  {
+    "AllowedOrigins": [
+      "http://localhost:3000",
+      "https://wire-recon.yourcompany.com"
+    ],
+    "AllowedMethods": ["GET", "HEAD"],
+    "AllowedHeaders": ["*"],
+    "ExposeHeaders": ["ETag"],
+    "MaxAgeSeconds": 3000
+  }
+]</code></pre>
+<ol start="4"><li><strong>Save changes.</strong></li></ol>
+<div class="note">Origins must match exactly: scheme + host + port, no trailing slash.</div>
+
+<h2 id="step6">8. Step 6 - Put the pool ID into the app</h2>
+<p>In the frontend's <code>.env</code> file set:</p>
+<pre><code>VITE_AWS_IDENTITY_POOL_ID=us-east-1:xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx</code></pre>
+<p>Confirm the bucket URL and region variables in the same file are correct, then restart the dev server (Vite reads <code>.env</code> only at startup).</p>
+
+<h2 id="step7">9. Step 7 - Test</h2>
+<ol>
+  <li>Run the app on <code>http://localhost:3000</code> and sign in with Okta.</li>
+  <li>Go to <strong>Import Data</strong>. The "AWS S3 wire reports" card should list dates.</li>
+  <li>Click <strong>Load {date} from S3</strong>. You should see report files and expected wires load.</li>
+</ol>
+<p>Optional CLI check of the role itself (needs an Okta ID token in <code>$TOKEN</code>):</p>
+<pre><code>aws cognito-identity get-id --identity-pool-id &lt;POOL_ID&gt; --region &lt;REGION&gt; \
+  --logins "loginprev.rnt.com/oauth2/aus16paiiwoJxU6FC1d8=$TOKEN"</code></pre>
+<p>Note the Logins key is the issuer <em>without</em> <code>https://</code>.</p>
+
+<h2 id="groups">10. Optional - per-group access (Okta groups)</h2>
+<p>To give different Okta groups different S3 permissions:</p>
+<ol>
+  <li>Make sure the Okta ID token includes a <code>groups</code> claim (Okta: Security &rarr; API &rarr; your authorization server &rarr; Claims &rarr; add <code>groups</code>, filter e.g. Matches regex <code>.*</code>, include in ID Token).</li>
+  <li>Create one IAM role per group (same trust policy as Step 3, different permissions).</li>
+  <li>Cognito &rarr; identity pool &rarr; <strong>User access</strong> &rarr; edit the Okta provider &rarr; Role selection = <strong>Choose role with rules</strong>.</li>
+  <li>Add a rule: Claim <code>groups</code>, Match type <code>Contains</code> (or Equals), Value = the Okta group name, Role = that group's role. Set "Role resolution" to <em>Deny</em> or the default role for no match.</li>
+</ol>
+
+<h2 id="trouble">11. Troubleshooting</h2>
+<table>
+  <tr><th>Symptom</th><th>Likely cause / fix</th></tr>
+  <tr><td><code>Invalid login token. Issuer doesn't match providerName</code></td><td>The provider in the identity pool does not match the token's <code>iss</code>. Compare exactly (no trailing slash).</td></tr>
+  <tr><td><code>Invalid login token. Incorrect token audience</code></td><td>The IAM provider audience must equal the ID token's <code>aud</code> (the Okta client ID). Use the ID token, not the access token.</td></tr>
+  <tr><td><code>Token is not from a supported provider of this identity pool</code></td><td>The OIDC provider was not selected in the identity pool, or the pool region is wrong.</td></tr>
+  <tr><td><code>Not authorized to perform sts:AssumeRoleWithWebIdentity</code></td><td>Role trust policy has the wrong pool ID in <code>aud</code>, or <code>amr</code> is not <code>authenticated</code>.</td></tr>
+  <tr><td>Browser console CORS error</td><td>Bucket CORS missing or origin does not match exactly. Allowed methods must include GET and HEAD.</td></tr>
+  <tr><td><code>AccessDenied</code> on list</td><td>Policy's <code>s3:prefix</code> condition does not match the prefix the app requests, or the bucket name in the ARN is wrong.</td></tr>
+  <tr><td>Expired token</td><td>Okta ID tokens are short-lived. Sign in again to refresh.</td></tr>
+  <tr><td>Works after pool ID added but nothing shown</td><td>Restart the dev server so Vite re-reads <code>.env</code>.</td></tr>
+</table>
+
+</main>
+</body>
+</html>
