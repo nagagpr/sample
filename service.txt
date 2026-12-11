@@ -1,1 +1,23 @@
-as
+Fix CodeQL alert #3 (rule js/insufficient-password-hash, "Use of password hash with insufficient computational effort") in lib/monitoring-auth.ts.
+
+Context:
+- authorizeMonitoring() reads process.env.MONITORING_API_KEY and compares it to the caller's token.
+- It currently builds `compareKey = randomBytes(32)` and `digest = (value) => createHmac("sha256", compareKey).update(value).digest()`, then compares digests with timingSafeEqual. The HMAC exists only to equalise lengths. CodeQL flags it because it treats the env var as a password being hashed with a fast hash.
+- This is an API key check, not password storage. Do NOT switch to bcrypt/scrypt/PBKDF2/argon2; that would be wrong for this use and add latency.
+
+Required change:
+1. Remove compareKey, the randomBytes and createHmac imports, and the digest helper.
+2. Add a small helper that compares raw bytes in constant time:
+   - Convert both strings to Buffers (utf8).
+   - If lengths differ, call timingSafeEqual(b, b) to keep timing roughly flat, then return false.
+   - Otherwise return timingSafeEqual(a, b).
+3. Keep reading process.env.MONITORING_API_KEY?.trim(). If it is empty or unset, fail closed (never authorize on an empty key) and keep the existing error status/behaviour.
+4. Remove the now-obsolete "Not password storage..." comment; add a one-line comment saying the comparison is constant-time on raw bytes.
+5. Don't change the function's public signature or response behaviour.
+
+Verification (do all of these before committing):
+- Type-check, lint and run the existing tests.
+- Add or update tests covering: correct key, wrong key, wrong-length key, missing Authorization/header, unset or empty MONITORING_API_KEY, and whitespace around the key.
+- Grep the repo for other uses of createHmac/createHash on secrets or API keys and report any similar patterns (don't change them without telling me).
+
+Git workflow (per my global instructions): no PRs or feature branches. Fetch the latest remote main, update local main, merge your changes onto it, resolve conflicts, re-run build/type-check/tests, then commit and push straight to main. After pushing, check the CI result and the CodeQL scan on main, confirm alert #3 is closed (or report why not), and report the outcome.
